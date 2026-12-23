@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Cramly ✨ - Gia sư AI gỡ rối từng bước</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+  <div id="app" class="max-w-xl mx-auto min-h-screen flex flex-col"></div>
+
+  <script>
+    // ==========================================
+    // ĐIỀN API KEY GEMINI CỦA BẠN VÀO DÒNG DƯỚI:
+    // ==========================================
+    const API_KEY = 'DIEN_API_KEY_CUA_BAN_VAO_DAY';
+    const MODEL_NAME = 'gemini-2.5-flash';
+    const GEMINI_URL = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL_NAME}:generateContent?key=${API_KEY}`;
+
+    const STORAGE_KEY = 'cramly_web_blind_spots_v1';
+
+    const MODES = [
+      {
+        id: 'step',
+        title: 'Gợi ý 1 bước',
+        subtitle: 'Chỉ hé lộ bước tiếp theo để bạn tự làm tiếp',
+        icon: '🧭',
+        instruction: 'Chỉ gợi ý DUY NHẤT 1 bước tiếp theo ngắn gọn và đặt 1 câu hỏi nhỏ để học sinh tự suy nghĩ, tuyệt đối không giải hết bài.'
+      },
+      {
+        id: 'root',
+        title: 'Giải thích từ gốc',
+        subtitle: 'Nhắc lại bản chất & công thức cốt lõi',
+        icon: '🌱',
+        instruction: 'Giải thích bản chất hiện tượng/khái niệm hoặc công thức gốc bằng ví dụ đời thường dễ hiểu, sau đó hỏi lại học sinh áp dụng vào bài như thế nào.'
+      },
+      {
+        id: 'check',
+        title: 'Soi chỗ sai',
+        subtitle: 'Tìm điểm vướng trong cách làm của bạn',
+        icon: '🔍',
+        instruction: 'Chỉ ra chính xác bước nào học sinh đang hiểu nhầm hoặc tính nhầm, giải thích ngắn lý do và gợi ý cách sửa.'
+      }
+    ];
+
+    let state = {
+      screen: 'home', // 'home' | 'chat' | 'blindspots'
+      problemText: '',
+      imageData: null, // { dataUrl, base64, mimeType }
+      selectedMode: MODES[0],
+      messages: [],
+      loading: false,
+      savingNote: false,
+      blindSpots: JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')
+    };
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    function renderMathInApp() {
+      if (window.renderMathInElement) {
+        renderMathInElement(document.getElementById('app'), {
+          delimiters: [
+            { left: '$$', right: '$$', display: true },
+            { left: '$', right: '$', display: false },
+            { left: '\\(', right: '\\)', display: false },
+            { left: '\\[', right: '\\]', display: true }
+          ],
+          throwOnError: false
+        });
+      }
+    }
+
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/\n/g, '<br/>');
+    }
+
+    async function callGemini(chatHistory, modeObj, retryCount = 0) {
+      const systemPrompt = `Bạn là trợ lý học tập Gen Z tên Cramly. Nhiệm vụ: gỡ rối khi học sinh không hiểu bài.
+Nguyên tắc bắt buộc:
+- Trả lời cực kỳ ngắn gọn (tối đa 3-4 câu), thân thiện, không giáo điều.
+- Mọi biểu thức toán/lý/hóa phải bọc trong dấu $...$ (ví dụ $3x^2 + 1$, $\\sin u$).
+- ${modeObj.instruction}`;
+
+      const contents = chatHistory.map((msg, idx) => {
+        const parts = [{ text: msg.text }];
+        if (idx === 0 && state.imageData?.base64) {
+          parts.push({
+            inline_data: {
+              mime_type: state.imageData.mimeType,
+              data: state.imageData.base64
+            }
+          });
+        }
+        return { role: msg.role === 'ai' ? 'model' : 'user', parts };
+      });
+
+      try {
+        const res = await fetch(GEMINI_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            system_instruction: { parts: [{ text: systemPrompt }] },
+            contents
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data?.error) {
+          const errMsg = data?.error?.message || `HTTP ${res.status}`;
+          if (errMsg.toLowerCase().includes('high demand') && retryCount < 2) {
+            await sleep(1500);
+            return await callGemini(chatHistory, modeObj, retryCount + 1);
+          }
+          return 'Lỗi API: ' + errMsg;
+        }
+        return data?.candidates?.[0]?.content?.parts?.[0]?.text || 'Mạng hơi lag, bạn thử lại nhé!';
+      } catch (err) {
+        return 'Lỗi kết nối: ' + (err?.message || String(err));
+      }
+    }
+
+    function handleImageUpload(e) {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataUrl = reader.result;
+        const base64 = dataUrl.split(',')[1];
+        state.imageData = { dataUrl, base64, mimeType: file.type || 'image/jpeg' };
+        render();
+      };
+      reader.readAsDataURL(file);
+    }
+
+    async function startSession(modeId) {
+      const modeObj = MODES.find((m) => m.id === modeId) || MODES[0];
+      if (!state.problemText.trim() && !state.imageData) {
+        alert('Bạn nhập chỗ đang vướng hoặc chọn ảnh đề bài trước nhé!');
+        return;
+      }
+      state.selectedMode = modeObj;
+      state.screen = 'chat';
+      state.loading = true;
+      const firstMsg = {
+        role: 'user',
+        text: state.problemText.trim()
+          ? `Chỗ mình đang vướng: "${state.problemText.trim()}"`
+          : 'Mình đang bị kẹt ở chỗ trong ảnh này, giúp mình hiểu với!'
+      };
+      state.messages = [firstMsg];
+      render();
+
+      const reply = await callGemini([firstMsg], modeObj);
+      state.messages.push({ role: 'ai', text: reply });
+      state.loading = false;
+      render();
+    }
+
+    async function sendChatMessage() {
+      const input = document.getElementById('chatInput');
+      const text = input?.value.trim();
+      if (!text || state.loading) return;
+
+      state.messages.push({ role: 'user', text });
+      state.loading = true;
+      render();
+
+      const reply = await callGemini(state.messages, state.selectedMode);
+      state.messages.push({ role: 'ai', text: reply });
+      state.loading = false;
+      render();
+    }
+
+    async function saveBlindSpot() {
+      if (state.messages.length < 2 || state.savingNote) return;
+      state.savingNote = true;
+      render();
+
+      try {
+        const convo = state.messages
+          .map((m) => `${m.role === 'user' ? 'Học sinh' : 'Cramly'}: ${m.text}`)
+          .join('\n');
+        const prompt = `Tóm tắt đoạn hội thoại học tập sau thành 2 ý ngắn gọn (dùng $...$ cho công thức toán):
+1. Lỗ hổng kiến thức (1 câu)
+2. Chìa khóa ghi nhớ (1-2 câu)
+
+${convo}`;
+
+        const res = await fetch(GEMINI_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: prompt }] }] })
+        });
+        const data = await res.json();
+        const summary =
+          data?.candidates?.[0]?.content?.parts?.[0]?.text ||
+          state.messages[state.messages.length - 1].text;
+
+        const newItem = {
+          id: Date.now().toString(),
+          topic: state.problemText.trim() || 'Bài tập từ ảnh chụp',
+          mode: state.selectedMode.title,
+          summary: summary.trim(),
+          createdAt: new Date().toLocaleDateString('vi-VN')
+        };
+        state.blindSpots = [newItem, ...state.blindSpots];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.blindSpots));
+        alert('Đã chốt vào Sổ tay Điểm mù! 🎯');
+      } catch (e) {
+        alert('Chưa lưu được, bạn thử bấm Chốt lại nhé.');
+      } finally {
+        state.savingNote = false;
+        render();
+      }
+    }
+
+    function deleteBlindSpot(id) {
+      state.blindSpots = state.blindSpots.filter((item) => item.id !== id);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.blindSpots));
+      render();
+    }
+
+    function render() {
+      const app = document.getElementById('app');
+
+      if (state.screen === 'home') {
+        app.innerHTML = `
+          <div class="p-5 flex-1">
+            <div class="flex items-center justify-between mb-6 mt-2">
+              <div>
+                <h1 class="text-2xl font-extrabold text-slate-900">Cramly ✨</h1>
+                <p class="text-xs text-slate-500 mt-0.5">Gỡ rối từng bước — Không chép lời giải</p>
+              </div>
+              <button onclick="state.screen='blindspots'; render();" class="bg-indigo-50 border border-indigo-200 text-indigo-700 font-bold text-xs px-3.5 py-2 rounded-full">
+                📌 Điểm mù (${state.blindSpots.length})
+              </button>
+            </div>
+
+            <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-sm mb-5">
+              <label class="block text-sm font-bold text-slate-800 mb-2">1. Bạn đang vướng ở đâu?</label>
+              <textarea
+                id="problemInput"
+                oninput="state.problemText = this.value"
+                rows="4"
+                placeholder="Ví dụ: Đạo hàm của $y = \\sin(3x^2 + 1)$ tại sao lại nhân thêm $6x$ vậy?"
+                class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 text-sm focus:outline-none focus:border-indigo-500"
+              >${state.problemText}</textarea>
+
+              <div class="flex gap-2 mt-3">
+                <label class="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold text-xs py-2.5 rounded-xl text-center cursor-pointer">
+                  🖼️ Chọn / Chụp ảnh đề
+                  <input type="file" accept="image/*" onchange="handleImageUpload(event)" class="hidden" />
+                </label>
+                <button onclick="state.problemText='Đạo hàm của $y = \\\\sin(3x^2 + 1)$ tại sao lại nhân thêm $6x$ vậy?'; render();" class="bg-indigo-50 text-indigo-600 font-semibold text-xs px-3 py-2.5 rounded-xl">
+                  Ví dụ Toán
+                </button>
+              </div>
+
+              ${state.imageData ? `
+                <div class="mt-3 text-center">
+                  <img src="${state.imageData.dataUrl}" class="max-h-44 mx-auto rounded-xl border border-slate-200" />
+                  <button onclick="state.imageData=null; render();" class="text-red-500 text-xs font-semibold mt-1.5">✕ Xóa ảnh</button>
+                </div>
+              ` : ''}
+            </div>
+
+            <p class="text-sm font-bold text-slate-800 mb-3">2. Chọn cách Gia sư Cramly hỗ trợ</p>
+            <div class="space-y-3">
+              ${MODES.map((m) => `
+                <button onclick="startSession('${m.id}')" class="w-full flex items-center bg-white hover:border-indigo-400 p-4 rounded-2xl border border-slate-200 shadow-sm text-left transition">
+                  <span class="text-2xl mr-3.5">${m.icon}</span>
+                  <div class="flex-1">
+                    <div class="font-bold text-slate-900 text-sm">${m.title}</div>
+                    <div class="text-xs text-slate-500 mt-0.5">${m.subtitle}</div>
+                  </div>
+                  <span class="text-indigo-600 font-bold text-lg">→</span>
+                </button>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      } else if (state.screen === 'blindspots') {
+        app.innerHTML = `
+          <div class="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between sticky top-0 z-10">
+            <button onclick="state.screen='home'; render();" class="text-lg font-bold text-slate-700 px-2">←</button>
+            <div class="text-center">
+              <div class="font-extrabold text-sm text-slate-900">Sổ tay Điểm mù 📌</div>
+              <div class="text-xs text-indigo-600 font-semibold">${state.blindSpots.length} lỗ hổng đã chốt</div>
+            </div>
+            <div class="w-8"></div>
+          </div>
+          <div class="p-4 space-y-3 flex-1">
+            ${state.blindSpots.length === 0 ? `
+              <div class="text-center mt-16 px-6">
+                <div class="font-bold text-slate-700 mb-1">Chưa có Điểm mù nào</div>
+                <p class="text-xs text-slate-500">Khi hỏi bài xong, bấm nút "Chốt" ở góc trên để lưu lại kiến thức hay nhầm nhé!</p>
+              </div>
+            ` : state.blindSpots.map((item) => `
+              <div class="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm">
+                <div class="flex justify-between text-xs mb-1.5">
+                  <span class="text-indigo-600 font-semibold">${item.mode} • ${item.createdAt}</span>
+                  <button onclick="deleteBlindSpot('${item.id}')" class="text-red-500 font-semibold">Xóa</button>
+                </div>
+                <div class="font-bold text-sm text-slate-900 mb-1.5">${escapeHtml(item.topic)}</div>
+                <div class="text-xs text-slate-700 leading-relaxed">${escapeHtml(item.summary)}</div>
+              </div>
+            `).join('')}
+          </div>
+        `;
+      } else {
+        app.innerHTML = `
+          <div class="bg-white border-b border-slate-200 px-4 py-3 flex items-center justify-between sticky top-0 z-10">
+            <button onclick="state.screen='home'; state.messages=[]; render();" class="text-lg font-bold text-slate-700 px-2">✕</button>
+            <div class="text-center">
+              <div class="font-extrabold text-sm text-slate-900">Gia sư Cramly 🤖</div>
+              <div class="text-xs text-indigo-600 font-semibold">${state.selectedMode.title}</div>
+            </div>
+            <button onclick="saveBlindSpot()" ${state.savingNote ? 'disabled' : ''} class="bg-emerald-500 hover:bg-emerald-600 text-white font-bold text-xs px-3.5 py-1.5 rounded-full">
+              ${state.savingNote ? 'Đang lưu...' : '🔖 Chốt'}
+            </button>
+          </div>
+
+          <div id="chatBox" class="flex-1 p-4 space-y-3 overflow-y-auto">
+            ${state.messages.map((m) => `
+              <div class="flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}">
+                <div class="max-w-[82%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
+                  m.role === 'user'
+                    ? 'bg-indigo-600 text-white rounded-br-sm'
+                    : 'bg-white text-slate-800 border border-slate-200 rounded-bl-sm shadow-sm'
+                }">
+                  ${escapeHtml(m.text)}
+                </div>
+              </div>
+            `).join('')}
+            ${state.loading ? `
+              <div class="flex justify-start">
+                <div class="bg-white border border-slate-200 px-4 py-2.5 rounded-2xl text-xs text-slate-500 shadow-sm">
+                  ⏳ Đang soi chỗ vướng...
+                </div>
+              </div>
+            ` : ''}
+          </div>
+
+          <div class="bg-white border-t border-slate-200 p-3 flex gap-2 sticky bottom-0">
+            <input
+              id="chatInput"
+              type="text"
+              onkeydown="if(event.key==='Enter') sendChatMessage()"
+              placeholder="Trả lời câu hỏi của AI hoặc hỏi thêm..."
+              class="flex-1 bg-slate-100 rounded-full px-4 py-2.5 text-sm focus:outline-none"
+            />
+            <button onclick="sendChatMessage()" ${state.loading ? 'disabled' : ''} class="w-10 h-10 rounded-full bg-indigo-600 text-white font-bold flex items-center justify-center">
+              ➤
+            </button>
+          </div>
+        `;
+      }
+
+      renderMathInApp();
+      const chatBox = document.getElementById('chatBox');
+      if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+    }
+
+    render();
+  </script>
+</body>
+</html>
